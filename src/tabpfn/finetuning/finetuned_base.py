@@ -273,9 +273,13 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
         save_checkpoint_interval: int | None = 10,
         use_fixed_preprocessing_seed: bool = True,
         experiment_logger: FinetuningLogger | None = None,
+        finetune_mode: str = "full",
+        finetune_cfg: dict[str, Any] | None = None,
     ):
         super().__init__()
         self.experiment_logger = experiment_logger
+        self.finetune_mode = finetune_mode
+        self.finetune_cfg = finetune_cfg
         self.device = device
         self.epochs = epochs
         self.time_limit = time_limit
@@ -691,8 +695,17 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
             )
             model_for_optimization = self._ddp_module_
 
+        # PEFT hook (ttc-dev): pick which parameters the optimizer trains; everything else
+        # is frozen. finetune_mode="full" reproduces upstream behavior exactly.
+        from tabpfn.finetuning.peft import select_trainable
+
+        trainable_params = select_trainable(
+            model_for_optimization,
+            mode=self.finetune_mode,
+            **(self.finetune_cfg or {}),
+        )
         optimizer = get_and_init_optimizer(
-            model_parameters=model_for_optimization.parameters(),  # type: ignore
+            model_parameters=trainable_params,  # type: ignore
             learning_rate=self.learning_rate,
             weight_decay=self.weight_decay,
             checkpoint_path=checkpoint_path,
