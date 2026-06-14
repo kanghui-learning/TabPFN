@@ -601,6 +601,13 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
             base_estimator_config,
             self.n_estimators_finetune,
         )
+        # ttc-dev fix: the training loop asserts the forward returns exactly
+        # `n_estimators_finetune` ensemble members (see _forward_with_loss), but TabPFN's
+        # auto_scale_n_estimators (default True) silently raises the ensemble size for wide
+        # datasets (n_features > 2*max_features_per_estimator), breaking that assertion.
+        # Disable it ONLY for the finetuning forward; the validation/final-inference configs
+        # keep auto-scaling so inference still gets full feature coverage.
+        finetuning_estimator_config["auto_scale_n_estimators"] = False
         if model_path is not None:
             finetuning_estimator_config["model_path"] = model_path
 
