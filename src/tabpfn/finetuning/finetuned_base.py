@@ -762,10 +762,24 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
         if is_main_process:
             logger.info("--- 🚀 Starting Fine-tuning ---")
         patience_counter = 0
-        best_model_state: dict[str, torch.Tensor] | None = None
+        # best_model_state is seeded with a snapshot of the PRE-FINETUNING (base) weights so that
+        # if no epoch ever improves over the pre-FT validation metric (best_epoch_ stays -1), the
+        # restore below ships the base checkpoint rather than the last (degraded) epoch's weights.
+        # Gated on early_stopping: with early_stopping=False we intentionally keep the last-epoch
+        # weights (e.g. a fixed-epoch cost-performance trajectory), so no seed is taken. The CPU
+        # clone mirrors the per-improvement snapshot below and bounds GPU memory.
+        best_model_state: dict[str, torch.Tensor] | None = (
+            {
+                k: v.detach().cpu().clone()
+                for k, v in self.finetuned_estimator_.model_.state_dict().items()
+            }
+            if self.early_stopping
+            else None
+        )
         # epoch bookkeeping (ttc-dev): exposed for experiment logging after fit.
-        # best_epoch_ = -1 means no epoch ever improved over the pre-finetuning validation
-        # (note: in that case the final weights are the LAST epoch's, not the pre-FT ones).
+        # best_epoch_ = -1 means no epoch ever improved over the pre-finetuning validation; with
+        # early_stopping on, the restore below then ships the pre-FT (base) weights, so the model
+        # is never worse than base on its own validation split.
         self.epochs_run_ = 0
         self.best_epoch_ = -1
         self.stopped_early_ = False
