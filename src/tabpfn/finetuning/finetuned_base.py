@@ -1089,6 +1089,12 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
         if self.early_stopping and best_model_state is not None:
             self.finetuned_estimator_.model_.load_state_dict(best_model_state)
 
+        # ttc-dev: expose the best validation metric (+ its direction) so an outer per-task lr sweep
+        # can select the best hyperparameter by validation (see ttc.finetune.lr_sweep). best_metric
+        # is the pre-FT baseline when no epoch improved (best_epoch_ == -1), matching the restore.
+        self.best_metric_ = float(best_metric)
+        self.greater_is_better_ = self._get_initial_best_metric() == float("-inf")
+
         # --- DDP cleanup ---
         self._ddp_module_ = None
         if using_ddp:
