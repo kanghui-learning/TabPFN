@@ -262,6 +262,7 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
         random_state: int = 0,
         early_stopping: bool = True,
         early_stopping_patience: int = 8,
+        validate_every_n_steps: int | None = None,
         min_delta: float = 1e-4,
         grad_clip_value: float | None = 1.0,
         use_lr_scheduler: bool = True,
@@ -292,6 +293,7 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
         self.random_state = random_state
         self.early_stopping = early_stopping
         self.early_stopping_patience = early_stopping_patience
+        self.validate_every_n_steps = validate_every_n_steps
         self.min_delta = min_delta
         self.grad_clip_value = grad_clip_value
         self.use_lr_scheduler = use_lr_scheduler
@@ -783,6 +785,8 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
         self.epochs_run_ = 0
         self.best_epoch_ = -1
         self.stopped_early_ = False
+        self.best_step_ = -1
+        _step_es_stop = False
 
         scheduler: LambdaLR | None = None
 
@@ -947,6 +951,57 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
                 epoch_batches += 1
                 global_step += 1
 
+                # ttc-dev, OPT-IN (validate_every_n_steps=None -> stock path, untouched).
+                # The stock loop validates once per EPOCH, so the checkpoint granularity is
+                # ceil(n_train / n_finetune_ctx_plus_query_samples) steps: 1 step at n=2k but 400
+                # at n=4M. That makes early-stopping resolution a function of dataset size, and on
+                # large n the useful region can sit entirely inside epoch 1 where no checkpoint
+                # exists. Here validation fires every k optimizer steps and patience counts those
+                # intervals, so resolution is identical at every n.
+                if (
+                    self.validate_every_n_steps is not None
+                    and self.early_stopping
+                    and global_step % self.validate_every_n_steps == 0
+                ):
+                    _sv = self._evaluate_model(
+                        validation_eval_config, X_train, y_train, X_val, y_val
+                    )
+                    _m = _sv.primary
+                    if is_main_process:
+                        # ttc-dev: the epoch-end block below (which owns the only log_epoch call)
+                        # is short-circuited in step-granular mode, and the step path's own
+                        # log_step carries TRAIN metrics only -- so without this the validation
+                        # trajectory is never recorded anywhere. Emitted as log_epoch because to a
+                        # curve consumer one call == one validation point.
+                        _step_log: dict[str, float] = {
+                            "train/epoch": epoch,
+                            f"val/{self._metric_name}": _m,
+                        }
+                        for _k, _v in _sv.secondary.items():
+                            _step_log[f"val/{_k}"] = _v
+                        # NOT mean_train_loss: that is the per-EPOCH aggregate and is only
+                        # assigned after this batch loop, so reading it here is an
+                        # UnboundLocalError on the very first validation.
+                        _step_log["train/loss"] = loss_scalar
+                        _logger.log_epoch(_step_log, step=global_step)
+                    if not np.isnan(_m):
+                        if self._is_improvement(_m, best_metric):
+                            best_metric = _m
+                            patience_counter = 0
+                            self.best_epoch_ = epoch + 1
+                            self.best_step_ = global_step
+                            best_model_state = {
+                                k: v.detach().cpu().clone()
+                                for k, v in
+                                self.finetuned_estimator_.model_.state_dict().items()
+                            }
+                        else:
+                            patience_counter += 1
+                            if patience_counter >= self.early_stopping_patience:
+                                self.stopped_early_ = True
+                                _step_es_stop = True
+                                break
+
                 if is_main_process:
                     current_lr = (
                         scheduler.get_last_lr()[0]
@@ -983,7 +1038,12 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
             )
 
             # --- Validation (rank 0 only), broadcast metric ---
-            if is_main_process:
+            if self.validate_every_n_steps is not None:
+                # step-granular mode: validation already ran inside the batch loop; NaN makes the
+                # checkpoint and early-stopping guards below no-op for this epoch boundary.
+                primary_metric = float("nan")
+                eval_result = EvalResult(primary=primary_metric)
+            elif is_main_process:
                 eval_result = self._evaluate_model(
                     validation_eval_config,
                     X_train,  # pyright: ignore[reportArgumentType]
@@ -1066,6 +1126,11 @@ class FinetunedTabPFNBase(BaseEstimator, ABC):
                             best_model_state
                         )
                     break
+
+            if _step_es_stop:
+                if best_model_state is not None:
+                    self.finetuned_estimator_.model_.load_state_dict(best_model_state)
+                break
 
             if self.time_limit is not None:
                 elapsed_time = time.monotonic() - start_time
